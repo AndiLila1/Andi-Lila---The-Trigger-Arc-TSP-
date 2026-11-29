@@ -138,6 +138,7 @@ def _greedy_random_cycle(
     alpha: float,
     deadline: float | None = None,
     outgoing_neighbors: tuple[tuple[int, ...], ...] | None = None,
+    by_trigger: dict[int, tuple[tuple[int, int | float], ...]] | None = None,
 ) -> tuple[int, ...] | None:
     """Construct a randomized greedy cycle using active trigger costs."""
     n = graph.node_count
@@ -148,11 +149,13 @@ def _greedy_random_cycle(
             tuple(dict.fromkeys(arc.head for arc in row)) for row in graph.outgoing
         )
 
-    by_trigger: dict[int, list[tuple[int, int | float]]] = {}
-    for relation in graph.relationships:
-        by_trigger.setdefault(relation.trigger_arc, []).append(
-            (relation.target_arc, relation.new_cost)
-        )
+    if by_trigger is None:
+        trigger_lists: dict[int, list[tuple[int, int | float]]] = {}
+        for relation in graph.relationships:
+            trigger_lists.setdefault(relation.trigger_arc, []).append(
+                (relation.target_arc, relation.new_cost)
+            )
+        by_trigger = {key: tuple(value) for key, value in trigger_lists.items()}
 
     route = [0]
     used_nodes = {0}
@@ -245,8 +248,8 @@ def _grasp_local_search(
     rng: random.Random,
     deadline: float | None = None,
     evaluation_limit: int | None = None,
-) -> tuple[int, ...]:
-    """Run variable-neighborhood descent with exact trigger-aware costs."""
+) -> tuple[tuple[int, ...], int | float]:
+    """Run variable-neighborhood descent and return its route and cached cost."""
     current_route = route
     current_cost = evaluator.evaluate(current_route, known_permutation=True)
     evaluation_limit = evaluation_limit or max(500, 20 * len(route) * len(route))
@@ -272,7 +275,7 @@ def _grasp_local_search(
                 break
         if not improved:
             neighborhood += 1
-    return current_route
+    return current_route, current_cost
 
 
 def solve_grasp(graph: Graph, config: GraspConfig | None = None) -> Solution | None:
@@ -287,12 +290,18 @@ def solve_grasp(graph: Graph, config: GraspConfig | None = None) -> Solution | N
     outgoing_neighbors = tuple(
         tuple(dict.fromkeys(arc.head for arc in row)) for row in graph.outgoing
     )
+    trigger_lists: dict[int, list[tuple[int, int | float]]] = {}
+    for relation in graph.relationships:
+        trigger_lists.setdefault(relation.trigger_arc, []).append(
+            (relation.target_arc, relation.new_cost)
+        )
+    by_trigger = {key: tuple(value) for key, value in trigger_lists.items()}
 
     for _ in range(max(1, config.iterations)):
         if deadline is not None and time.monotonic() >= deadline:
             break
         route = _greedy_random_cycle(
-            graph, rng, config.alpha, deadline, outgoing_neighbors
+            graph, rng, config.alpha, deadline, outgoing_neighbors, by_trigger
         )
         # If the restricted candidate list dead-ends, try the complete randomized
         # constructor so a feasible cycle is not missed on a sparse graph.
@@ -300,11 +309,13 @@ def solve_grasp(graph: Graph, config: GraspConfig | None = None) -> Solution | N
             route = _random_cycle(graph, rng, deadline, outgoing_neighbors)
         if route is None:
             continue
-        improved_route = _grasp_local_search(evaluator, route, rng, deadline)
-        cost, arc_ids = evaluator.evaluate_with_arcs(
-            improved_route, known_permutation=True
+        improved_route, cost = _grasp_local_search(
+            evaluator, route, rng, deadline
         )
         if math.isfinite(cost) and (best is None or cost < best.cost):
+            _, arc_ids = evaluator.evaluate_with_arcs(
+                improved_route, known_permutation=True
+            )
             best = Solution(improved_route, cost, arc_ids)
     return best
 
